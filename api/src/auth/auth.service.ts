@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { ForbiddenException, Inject, Injectable, UnauthorizedException } from '@nestjs/common';
 import { twitterConfig } from './auth.config';
 import { makeSignature, obtainOauthAccessToken, obtainOauthRequestToken, requestTokenSignature } from './twitter/utils';
 import { OAuth } from 'oauth';
@@ -8,6 +8,9 @@ import { User } from 'src/db/entities/user.entity';
 import { Repository } from 'typeorm';
 import { uniqueNamesGenerator, Config, adjectives, colors, animals } from 'unique-names-generator';
 import { AuthProvider } from 'src/db/entities/auth-provider.entity';
+import { randomBytes } from 'crypto';
+import { verifyMessage } from 'ethers';
+import { getUserIdFromReferralCode, verifyExpiration } from '../referral/utils';
 
 interface RequestTokenResponse {
     oauth_token: string;
@@ -26,96 +29,238 @@ export class AuthService {
         private authProviderRepository: Repository<AuthProvider>,
     ) { }
 
-    async generateToken(emailId, provider, providerUserId, providerAccessData): Promise<{ token: string, hasAccess: boolean, userName: string }> {
-        let hasAccess = false;
+    async authenticateWithProvider(providerInput: string, providerAccessData: any, referralCode?: string): Promise<{ token: string, hasAccess: boolean, userName: string }> {
+        const provider = String(providerInput || '').toLowerCase();
+        let identity: { email: string, providerUserId: string, provider: string, metadata: Record<string, unknown> };
 
-        if (!emailId || !provider || !providerUserId || !providerAccessData) return null
-        const user = await this.userRepository.findOne({ where: { email: emailId } });
-        if (!user) {
-            const customConfig: Config = {
-                dictionaries: [adjectives, colors],
-                separator: '-',
-                length: 2,
+        if (provider === 'twitter') {
+            identity = await this.verifyTwitterIdentity(providerAccessData);
+        } else if (provider === 'google') {
+            identity = await this.verifyGoogleIdentity(providerAccessData);
+        } else {
+            throw new UnauthorizedException('Unsupported sign-in provider');
+        }
+
+        return this.issueSessionForVerifiedIdentity(identity, referralCode);
+    }
+
+    private async verifyTwitterIdentity(data: any): Promise<{ email: string, providerUserId: string, provider: string, metadata: Record<string, unknown> }> {
+        const oauthToken = data?.oauth_token;
+        const oauthTokenSecret = data?.oauth_token_secret;
+        if (typeof oauthToken !== 'string' || typeof oauthTokenSecret !== 'string' || !oauthToken || !oauthTokenSecret) {
+            throw new UnauthorizedException('Twitter verification is required');
+        }
+
+        try {
+            const verified = await this.verifyTwitterUser(oauthToken, oauthTokenSecret, '', '');
+            if (!verified?.signin || !verified.emailId || !verified.screenName) {
+                throw new Error('Incomplete Twitter profile');
+            }
+            return {
+                email: String(verified.emailId).trim().toLowerCase(),
+                providerUserId: String(verified.screenName),
+                provider: 'twitter',
+                metadata: { screenName: String(verified.screenName) },
             };
+        } catch (error) {
+            throw new UnauthorizedException('Twitter verification failed');
+        }
+    }
 
+    private async verifyGoogleIdentity(data: any): Promise<{ email: string, providerUserId: string, provider: string, metadata: Record<string, unknown> }> {
+        const accessToken = data?.access_token;
+        if (typeof accessToken !== 'string' || !accessToken) {
+            throw new UnauthorizedException('Google verification is required');
+        }
+
+        let profile: any;
+        try {
+            const response = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+                headers: { Authorization: `Bearer ${accessToken}` },
+            });
+            if (!response.ok) {
+                throw new Error('Google rejected the access token');
+            }
+            profile = await response.json();
+        } catch (error) {
+            throw new UnauthorizedException('Google verification failed');
+        }
+
+        if (typeof profile?.sub !== 'string' || typeof profile?.email !== 'string' || profile.email_verified !== true) {
+            throw new UnauthorizedException('Verified Google email is required');
+        }
+
+        return {
+            email: profile.email.trim().toLowerCase(),
+            providerUserId: profile.sub,
+            provider: 'google',
+            metadata: { email: profile.email },
+        };
+    }
+
+    private async issueSessionForVerifiedIdentity(identity: { email: string, providerUserId: string, provider: string, metadata: Record<string, unknown> }, referralCode?: string): Promise<{ token: string, hasAccess: boolean, userName: string }> {
+        let user = await this.userRepository.findOne({ where: { email: identity.email } });
+
+        if (!user) {
             const randomName: string = uniqueNamesGenerator({
                 dictionaries: [adjectives, colors, animals]
             });
-
-
-            const payload = {
-                emailId: emailId,
+            user = this.userRepository.create({
+                email: identity.email,
                 username: randomName,
-                auth: provider
+            });
+            await this.userRepository.save(user);
+            if (referralCode) {
+                await this.applyReferralCode(user, referralCode);
             }
-            const refreshToken = this.generateRefreshToken(payload);
-            const accessToken = this.generateAccessToken(payload);
-
-            const newUser = this.userRepository.create({
-                email: emailId,
-                username: randomName,
-                refresh_token: refreshToken,
-                access_token: accessToken,
-            })
-
-            await this.userRepository.save(newUser);
-
-            const newAuthProvider = this.authProviderRepository.create({
-                provider_user_id: providerUserId,
-                user_id: newUser.id,
-                provider: provider,
-                provider_access_data: providerAccessData
-            })
-
-            provider == 'metamask' && (hasAccess = true)
-
-            await this.authProviderRepository.save(newAuthProvider);
-
-            return { token: accessToken, hasAccess: hasAccess, userName: randomName }
-        } else {
-            const authProvider = await this.authProviderRepository.find({ where: { user_id: user.id } });
-            authProvider.forEach(async (auth) => {
-                if (auth.provider == 'metamask') {
-                    hasAccess = true
-                }
-            })
-            if (!authProvider) {
-                const newAuthProvider = this.authProviderRepository.create({
-                    provider_user_id: providerUserId,
-                    user_id: user.id,
-                    provider: provider,
-                    provider_access_data: providerAccessData
-                })
-
-                await this.authProviderRepository.save(newAuthProvider);
-            }
-
-            const payload = {
-                emailId: emailId,
-                username: user.username,
-                auth: provider
-            }
-            const accessToken = this.generateAccessToken(payload);
-            return { token: accessToken, hasAccess: hasAccess, userName: user.username }
         }
 
+        const providers = await this.authProviderRepository.find({ where: { user_id: user.id } });
+        const alreadyLinked = providers.some((auth) =>
+            auth.provider === identity.provider && auth.provider_user_id === identity.providerUserId
+        );
+
+        if (!alreadyLinked) {
+            const linkedToAnotherUser = await this.authProviderRepository.findOne({
+                where: { provider: identity.provider, provider_user_id: identity.providerUserId }
+            });
+            if (linkedToAnotherUser && linkedToAnotherUser.user_id !== user.id) {
+                throw new ForbiddenException('This provider account is linked to another user');
+            }
+            const newAuthProvider = this.authProviderRepository.create({
+                provider_user_id: identity.providerUserId,
+                user_id: user.id,
+                provider: identity.provider,
+                provider_access_data: identity.metadata,
+            });
+            await this.authProviderRepository.save(newAuthProvider);
+            providers.push(newAuthProvider);
+        }
+
+        const hasAccess = providers.some((auth) => auth.provider === 'metamask');
+        const payload = {
+            sub: String(user.id),
+            emailId: user.email,
+            username: user.username,
+            auth: identity.provider,
+        };
+        const accessToken = this.generateAccessToken(payload);
+        return { token: accessToken, hasAccess, userName: user.username };
     }
 
-    async signInWithWallet(email: string, walletAddress: string) {
+    private async applyReferralCode(newUser: User, referralCode: string): Promise<void> {
+        if (!referralCode || referralCode.length > 2048 || !verifyExpiration(referralCode)) {
+            return;
+        }
+        const referrerIdValue = getUserIdFromReferralCode(referralCode);
+        if (!referrerIdValue || !/^\d+$/.test(referrerIdValue)) {
+            return;
+        }
+        const referrerId = Number(referrerIdValue);
+        if (!Number.isSafeInteger(referrerId) || referrerId === newUser.id) {
+            return;
+        }
+        const referrer = await this.userRepository.findOne({ where: { id: referrerId } });
+        if (!referrer) {
+            return;
+        }
+        newUser.referred_by = referrer.id;
+        await this.userRepository.save(newUser);
+        await this.userRepository.increment({ id: referrerId }, 'points', 1);
+    }
+
+    private normalizeWalletAddress(walletAddress: string): string {
+        if (typeof walletAddress !== 'string' || !/^0x[a-fA-F0-9]{40}$/.test(walletAddress)) {
+            throw new UnauthorizedException('Invalid wallet address');
+        }
+        return walletAddress.toLowerCase();
+    }
+
+    private walletMessage(email: string, walletAddress: string, challenge: string): string {
+        return `ReF-Code wallet verification\nUser: ${email}\nWallet: ${walletAddress}\nChallenge: ${challenge}`;
+    }
+
+    async createWalletChallenge(email: string, walletAddress: string): Promise<{ message: string, challenge: string }> {
+        const normalizedAddress = this.normalizeWalletAddress(walletAddress);
         const user = await this.userRepository.findOne({ where: { email: email } });
-        if (user) {
-            const authProvider = await this.authProviderRepository.find({ where: { user_id: user.id, provider: 'metamask' } });
-            if (!authProvider || authProvider.length <= 0) {
-                const newAuthProvider = this.authProviderRepository.create({
-                    user_id: user.id,
-                    provider: 'metamask',
-                    provider_user_id: walletAddress,
-                    provider_access_data: { walletAddress: walletAddress }
-                })
-                await this.authProviderRepository.save(newAuthProvider);
+        if (!user) {
+            throw new UnauthorizedException('User not found');
+        }
+        const challenge = this.jwtService.sign(
+            {
+                sub: String(user.id),
+                purpose: 'wallet-link',
+                walletNonce: randomBytes(16).toString('hex'),
+            },
+            { expiresIn: '5m' },
+        );
+        return {
+            challenge,
+            message: this.walletMessage(user.email, normalizedAddress, challenge),
+        };
+    }
+
+    async signInWithWallet(
+        email: string,
+        walletAddress: string,
+        signature: string,
+        challengeToken: string,
+    ) {
+        const normalizedAddress = this.normalizeWalletAddress(walletAddress);
+        if (typeof signature !== 'string' || typeof challengeToken !== 'string') {
+            throw new UnauthorizedException('Wallet signature is required');
+        }
+
+        const user = await this.userRepository.findOne({ where: { email: email } });
+        if (!user) {
+            throw new UnauthorizedException('User not found');
+        }
+
+        let challengePayload: any;
+        try {
+            challengePayload = await this.jwtService.verifyAsync(challengeToken);
+        } catch (error) {
+            throw new UnauthorizedException('Invalid or expired wallet challenge');
+        }
+        if (
+            challengePayload?.purpose !== 'wallet-link' ||
+            challengePayload?.sub !== String(user.id) ||
+            typeof challengePayload?.walletNonce !== 'string'
+        ) {
+            throw new UnauthorizedException('Invalid wallet challenge');
+        }
+
+        const message = this.walletMessage(user.email, normalizedAddress, challengeToken);
+        let recoveredAddress: string;
+        try {
+            recoveredAddress = verifyMessage(message, signature);
+        } catch (error) {
+            throw new UnauthorizedException('Invalid wallet signature');
+        }
+        if (recoveredAddress.toLowerCase() !== normalizedAddress) {
+            throw new UnauthorizedException('Wallet signature does not match address');
+        }
+
+        const existingForUser = await this.authProviderRepository.find({
+            where: { user_id: user.id, provider: 'metamask' },
+        });
+        if (existingForUser.some((auth) => auth.provider_user_id?.toLowerCase() !== normalizedAddress)) {
+            throw new ForbiddenException('A different wallet is already linked to this account');
+        }
+        if (existingForUser.length === 0) {
+            const linkedToAnotherUser = await this.authProviderRepository.findOne({
+                where: { provider: 'metamask', provider_user_id: normalizedAddress },
+            });
+            if (linkedToAnotherUser && linkedToAnotherUser.user_id !== user.id) {
+                throw new ForbiddenException('This wallet is linked to another account');
             }
-        } else {
-            return { hasAccess: false }
+            const newAuthProvider = this.authProviderRepository.create({
+                user_id: user.id,
+                provider: 'metamask',
+                provider_user_id: normalizedAddress,
+                provider_access_data: { walletAddress: normalizedAddress }
+            });
+            await this.authProviderRepository.save(newAuthProvider);
         }
 
         return { hasAccess: true }
@@ -158,7 +303,7 @@ export class AuthService {
         return accessToken
     }
 
-    async verifyTwitterUser(oauth_token, oauth_token_secret, user_id, screen_name) {
+    async verifyTwitterUser(oauth_token, oauth_token_secret, user_id, screen_name): Promise<any> {
         const oauth = new OAuth(
             'https://api.twitter.com/oauth/request_token',
             'https://api.twitter.com/oauth/access_token',
@@ -219,4 +364,3 @@ export class AuthService {
     }
 
 }
-

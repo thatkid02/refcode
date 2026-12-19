@@ -60,6 +60,25 @@ export default function DashboardPage() {
 
     const addWallet = async (address: string) => {
         try {
+            const challengeRes = await fetch(TwitterConfig.wallet_challenge_uri, {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${sessionStorage.getItem("token")}`,
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({ walletAddress: address }),
+            });
+            if (challengeRes.status === 401) {
+                setError("Please login again");
+                sessionStorage.clear();
+                window.location.reload();
+                return;
+            }
+            const { message, challenge } = await challengeRes.json();
+            const signature = await ehtWindow.ethereum.request({
+                method: "personal_sign",
+                params: [message, address],
+            });
             const res = await fetch(TwitterConfig.wallet_login_uri, {
                 method: "POST",
                 headers: {
@@ -67,8 +86,9 @@ export default function DashboardPage() {
                     "Content-Type": "application/json",
                 },
                 body: JSON.stringify({
-                    emailId,
                     walletAddress: address,
+                    signature,
+                    challengeToken: challenge,
                 }),
             });
 

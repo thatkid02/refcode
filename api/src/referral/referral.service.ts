@@ -32,18 +32,17 @@ export class ReferralCodeService {
             return { message: "Invalid Referral Code or Expired" }
         }
 
-        referredUser.points += 1
-
-        await this.userRepository.save(referredUser);
-
         return {
             message: "Success", referredUser: referredUser.username, referredUserId: referredUser.id
         }
     }
 
     async verifyRefCode(referralCode: string) {
-        const isValid = verifyExpiration(referralCode)
-        return isValid ? { userId: getUserIdFromReferralCode(referralCode) } : { userId: null }
+        if (!referralCode || referralCode.length > 2048 || !verifyExpiration(referralCode)) {
+            return { userId: null }
+        }
+        const userId = getUserIdFromReferralCode(referralCode);
+        return userId && /^\d+$/.test(userId) ? { userId } : { userId: null }
     }
 
 

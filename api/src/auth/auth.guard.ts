@@ -22,6 +22,13 @@ export class AuthGuard implements CanActivate {
 
     try {
       const payload = await this.authService.verifyToken(token);
+      if (
+        !payload ||
+        typeof payload.sub !== 'string' ||
+        typeof payload.emailId !== 'string'
+      ) {
+        throw new UnauthorizedException('Invalid token claims');
+      }
       request.user = payload;
       return true;
     } catch (error) {

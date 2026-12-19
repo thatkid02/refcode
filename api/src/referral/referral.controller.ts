@@ -1,5 +1,6 @@
-import { Controller, Get, UseGuards, Request, Query, Body } from '@nestjs/common';
+import { Controller, Get, UseGuards, Request, Query } from '@nestjs/common';
 import { ReferralCodeService } from './referral.service';
+import { AuthGuard } from '../auth/auth.guard';
 
 @Controller('refcode')
 export class ReferralCodeController {
@@ -21,11 +22,10 @@ export class ReferralCodeController {
     //     return this.referralCodeService.verifyRefCode(referralCode);
     // }
 
+    @UseGuards(AuthGuard)
     @Get('generate')
     async generateReferralCode(@Request() req) {
-        const userId = req.user.id;
-        const referralCode = await this.referralCodeService.generateReferralCode(userId);
-        return { referralCode };
+        return this.referralCodeService.generateReferralCode(req.user.emailId);
     }
 
 }
