@@ -2,7 +2,7 @@ import { TypeOrmModuleOptions } from '@nestjs/typeorm';
 
 export const config: TypeOrmModuleOptions = {
   type: 'postgres',
-  host: '192.168.1.73' || '30.4.1.201',
+  host: process.env.REFCODE_POSTGRES_DB_HOST || 'localhost',
   port: Number(process.env.REFCODE_POSTGRES_DB_PORT) || 5432,
   username: process.env.REFCODE_POSTGRES_DB_USER,
   password: process.env.REFCODE_POSTGRES_DB_PASSWORD,

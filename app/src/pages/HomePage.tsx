@@ -60,6 +60,7 @@ export default function HomePage() {
 
             sessionStorage.setItem("refferedBy", referredUser);
             sessionStorage.setItem("refferedUserId", referredUserId);
+            sessionStorage.setItem("referralCode", refcode);
             if (message && message != "Success") setError(message);
             setReferredBy(referredUser);
         }
@@ -130,7 +131,8 @@ export default function HomePage() {
                 provider: response.auth,
                 providerUserId: response.screenName,
                 email: response.emailId,
-                provider_access_data: data
+                provider_access_data: data,
+                referralCode: sessionStorage.getItem("referralCode") || undefined
             }),
         })
             .then((response) => response.json())

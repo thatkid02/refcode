@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Post, Request, Res, UseGuards } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { Response } from 'express';
 import { AuthGuard } from './auth.guard';
@@ -13,20 +13,21 @@ export class AuthController {
 
     @Post('login')
     async login(
-        @Body('provider') provider: string,
-        @Body('providerUserId') providerUserId: string,
-        @Body('provider_access_data') providerAccessData: object,
-        @Body('email') email: string,
+        @Body() body: { provider?: string; provider_access_data?: unknown; referralCode?: string },
         @Res({ passthrough: true }) response: Response,
     ): Promise<{ token: string, hasAccess: boolean, userName: string }> {
-        const { token, hasAccess, userName } = await this.auth.generateToken(email, provider, providerUserId, providerAccessData);
-        response.cookie('access_token', token, {
+        const result = await this.auth.authenticateWithProvider(
+            body?.provider,
+            body?.provider_access_data,
+            body?.referralCode,
+        );
+        response.cookie('access_token', result.token, {
             httpOnly: true,
-            secure: false,
+            secure: process.env.NODE_ENV === 'production',
             sameSite: 'strict',
             maxAge: 3600000,
         });
-        return { token, hasAccess, userName };
+        return result;
     }
 
     @Post('/twitter')
@@ -50,24 +51,35 @@ export class AuthController {
     }
 
     @UseGuards(AuthGuard)
+    @Post('/wallet/challenge')
+    async walletChallenge(
+        @Request() req,
+        @Body('walletAddress') walletAddress: string,
+    ) {
+        return this.auth.createWalletChallenge(req.user.emailId, walletAddress);
+    }
+
+    @UseGuards(AuthGuard)
     @Post('/wallet')
     async signInWithWallet(
-        @Body('emailId') email: string,
-        @Body('walletAddress') walletAddress: string
+        @Request() req,
+        @Body('walletAddress') walletAddress: string,
+        @Body('signature') signature: string,
+        @Body('challengeToken') challengeToken: string,
     ) {
-        return this.auth.signInWithWallet(email, walletAddress);
+        return this.auth.signInWithWallet(req.user.emailId, walletAddress, signature, challengeToken);
     }
 
     @UseGuards(AuthGuard)
     @Post('myrefcode')
-    async getMyReferralCode(@Body('emailId') emailId: string) {
-        return this.referralCodeService.getMyReferralCode(emailId)
+    async getMyReferralCode(@Request() req) {
+        return this.referralCodeService.getMyReferralCode(req.user.emailId)
     }
 
     @UseGuards(AuthGuard)
     @Post('referral/generate')
-    async generateReferralCode(@Body('emailId') emailId: string) {
-        return this.referralCodeService.generateReferralCode(emailId)
+    async generateReferralCode(@Request() req) {
+        return this.referralCodeService.generateReferralCode(req.user.emailId)
     }
 
     @UseGuards(AuthGuard)
@@ -76,4 +88,3 @@ export class AuthController {
         return this.referralCodeService.getReferralLeaderboard();
     }
 }
-

@@ -1,68 +1,64 @@
 import * as crypto from 'crypto';
 
-export function generateRandomString(length: number): string {
-    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let result = '';
-    for (let i = 0; i < length; i++) {
-        result += characters.charAt(Math.floor(Math.random() * characters.length));
+const MAX_REFERRAL_CODE_LENGTH = 2048;
+
+function getSigningKey(secretKey: string = process.env.JWT_SECRET): Buffer {
+    if (!secretKey) {
+        throw new Error('JWT_SECRET is not configured');
     }
-    return result;
+    // Derive a fixed-size HMAC key without silently truncating or padding the secret.
+    return crypto.createHash('sha256').update(secretKey, 'utf8').digest();
 }
 
+function signPayload(payload: string, secretKey?: string): string {
+    return crypto
+        .createHmac('sha256', getSigningKey(secretKey))
+        .update(payload)
+        .digest('base64url');
+}
 
-function ensureKeyLength(secretKey: string): Buffer {
-    const keyLength = 32;
-    if (secretKey.length < keyLength) {
-        return Buffer.concat([Buffer.from(secretKey), Buffer.alloc(keyLength - secretKey.length)]);
-    } else if (secretKey.length > keyLength) {
-        return Buffer.from(secretKey.slice(0, keyLength));
+function decodeReferralCode(referralCode: string, secretKey?: string): { userId: string; expiration: number } | null {
+    if (typeof referralCode !== 'string' || referralCode.length === 0 || referralCode.length > MAX_REFERRAL_CODE_LENGTH) {
+        return null;
     }
-    return Buffer.from(secretKey);
-}
 
-// Function to encrypt user ID with a secret key
-export function maskUserId(userId: string, secretKey: string = process.env.JWT_SECRET): string {
-    const iv = crypto.randomBytes(16); // Generate a random IV (Initialization Vector)
-    const key = ensureKeyLength(secretKey);
-    const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
-    let encrypted = cipher.update(userId, 'utf8', 'hex');
-    encrypted += cipher.final('hex');
-    return iv.toString('hex') + encrypted;
-}
-
-export function unmaskUserId(maskedUserId: string, secretKey: string = process.env.JWT_SECRET): string | null {
-    const iv = Buffer.from(maskedUserId.slice(0, 32), 'hex');
-    const encryptedText = maskedUserId.slice(32);
-    const key = ensureKeyLength(secretKey);
-    const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
-    let decrypted = decipher.update(encryptedText, 'hex', 'utf8');
-    decrypted += decipher.final('utf8');
-    return decrypted;
-}
-
-export function generateReferralCode(userId: string, expirationSeconds: number = 180) {
-    const secretKey = process.env.JWT_SECRET;
-    const maskedUserId = maskUserId(userId, secretKey);
-    const expiration = Date.now() + (expirationSeconds * 1000); // Convert seconds to milliseconds
-    const expirationString = expiration.toString(36);
-    return { 'refcode': `${maskedUserId}${expirationString}` };
-}
-
-export function verifyExpiration(referralCode: string): boolean {
-    if (referralCode == null) return false
-    try {
-        const currentTime = Date.now();
-        const expirationString = referralCode.substring(referralCode.length - 8);
-        const expirationTime = parseInt(expirationString, 36);
-        return expirationTime > currentTime;
-    } catch (err) {
-        console.log(err)
-        return false
+    const parts = referralCode.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+        return null;
     }
+
+    const expectedSignature = Buffer.from(signPayload(parts[0], secretKey), 'utf8');
+    const suppliedSignature = Buffer.from(parts[1], 'utf8');
+    if (
+        expectedSignature.length !== suppliedSignature.length ||
+        !crypto.timingSafeEqual(expectedSignature, suppliedSignature)
+    ) {
+        return null;
+    }
+
+    const payload = Buffer.from(parts[0], 'base64url').toString('utf8');
+    const match = /^(\d+):(\d+)$/.exec(payload);
+    if (!match) {
+        return null;
+    }
+
+    return { userId: match[1], expiration: Number(match[2]) };
+}
+
+export function generateReferralCode(userId: string, expirationSeconds: number = 180, secretKey: string = process.env.JWT_SECRET) {
+    if (!/^\d+$/.test(userId)) {
+        throw new Error('Invalid user id');
+    }
+    const expiration = Date.now() + (expirationSeconds * 1000);
+    const payload = Buffer.from(`${userId}:${expiration}`, 'utf8').toString('base64url');
+    return { refcode: `${payload}.${signPayload(payload, secretKey)}` };
+}
+
+export function verifyExpiration(referralCode: string, secretKey: string = process.env.JWT_SECRET): boolean {
+    const decoded = decodeReferralCode(referralCode, secretKey);
+    return decoded !== null && decoded.expiration > Date.now();
 }
 
 export function getUserIdFromReferralCode(referralCode: string, secretKey: string = process.env.JWT_SECRET): string | null {
-    const maskedUserId = referralCode.substring(0, referralCode.length - 8);
-    const originalUserId = unmaskUserId(maskedUserId, secretKey);
-    return originalUserId;
+    return decodeReferralCode(referralCode, secretKey)?.userId ?? null;
 }
